@@ -1,0 +1,15 @@
+command: ['streamlit', 'run', 'app.py']
+
+env:
+  - name: GENIE_SPACE_ID
+    value: '01f20342b0b414e588aae423e308459a'
+  - name: RAG_ENDPOINT
+    value: 'dphone_endpoint_advanced'
+  - name: ROUTER_ENDPOINT
+    value: 'databricks-gpt-oss-20b'
+  - name: FEEDBACK_TABLE
+    value: 'workspace.genai_course.dphone_chat_app_feedback'
+  - name: DATABRICKS_WAREHOUSE_ID
+    value: '09e1956a774371c6'
+  - name: STREAMLIT_GATHER_USAGE_STATS
+    value: 'false'
