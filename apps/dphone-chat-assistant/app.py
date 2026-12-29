@@ -429,6 +429,25 @@ st.caption(
     "— I'll route your question to the right engine and show the sources I used."
 )
 
+# Route override: let the user force an engine instead of the LLM router.
+ROUTE_OPTIONS = {"Auto": None, "📊 Sales data": "genie", "📚 Docs": "rag", "📊+📚 Both": "both"}
+st.pills("Route:", list(ROUTE_OPTIONS), default="Auto", key="route-override",
+         help="Auto lets the smart router decide; the others force a single engine.")
+
+# Export the whole conversation so far as a Markdown transcript.
+if st.session_state.messages:
+    transcript = "\n\n---\n\n".join(
+        f"**{'You' if m['role'] == 'user' else 'dPhone Assistant'}**\n\n{m['content']}"
+        for m in st.session_state.messages
+    )
+    st.download_button(
+        "⬇️ Export chat transcript",
+        data=transcript.encode("utf-8"),
+        file_name=f"dphone-chat-{time.strftime('%Y%m%d-%H%M%S')}.md",
+        mime="text/markdown",
+        key="dl-transcript",
+    )
+
 
 def render_message(msg):
     with st.chat_message(msg["role"], avatar="🤖" if msg["role"] == "assistant" else None):
@@ -443,6 +462,14 @@ def render_message(msg):
         if msg.get("df") is not None:
             with st.expander("Results & visualization", expanded=True):
                 render_chart(msg["df"], key=msg["id"])
+                st.download_button(
+                    "⬇️ Download results (CSV)",
+                    data=msg["df"].to_csv(index=False).encode("utf-8"),
+                    file_name=f"dphone-results-{msg['id'][:8]}.csv",
+                    mime="text/csv",
+                    key=f"dl-{msg['id']}",
+                    use_container_width=True,
+                )
 
 
 def answer_question(prompt: str):
@@ -452,7 +479,12 @@ def answer_question(prompt: str):
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    source = route_question(prompt)
+    override = ROUTE_OPTIONS.get(st.session_state.get("route-override") or "Auto")
+    if override:
+        source = override
+    else:
+        with st.status("🧠 Choosing the best engine for your question…"):
+            source = route_question(prompt)
     sections = []
     sql, tables, df, suggested = None, [], None, []
 
@@ -479,9 +511,10 @@ def answer_question(prompt: str):
     # Execute Genie SQL for the results table / charts
     if sql:
         try:
-            df, df_err = run_sql(sql)
-            if df_err:
-                df = None
+            with st.status("📈 Running the SQL for results & chart…"):
+                df, df_err = run_sql(sql)
+                if df_err:
+                    df = None
         except Exception:  # noqa: BLE001
             df = None
 
