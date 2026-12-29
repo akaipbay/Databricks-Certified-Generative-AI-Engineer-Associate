@@ -9,6 +9,8 @@ env:
     value: 'databricks-gpt-oss-20b'
   - name: FEEDBACK_TABLE
     value: 'workspace.genai_course.dphone_chat_app_feedback'
+  - name: REQUESTS_TABLE
+    value: 'workspace.genai_course.dphone_chat_app_requests'
   - name: DATABRICKS_WAREHOUSE_ID
     value: '09e1956a774371c6'
   - name: STREAMLIT_GATHER_USAGE_STATS

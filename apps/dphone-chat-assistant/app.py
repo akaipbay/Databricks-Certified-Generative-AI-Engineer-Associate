@@ -9,6 +9,8 @@ Routes each question between:
 
 Every answer can be rated (thumbs up/down + comment); feedback is stored in
 workspace.genai_course.dphone_chat_app_feedback for quality tracking.
+Every question is also logged to workspace.genai_course.dphone_chat_app_requests
+(input, output, route, token usage, duration) for app-level monitoring.
 """
 
 import os
@@ -30,6 +32,7 @@ GENIE_SPACE_ID = os.environ.get("GENIE_SPACE_ID", "01f20342b0b414e588aae423e3084
 RAG_ENDPOINT = os.environ.get("RAG_ENDPOINT", "dphone_endpoint_advanced")
 ROUTER_ENDPOINT = os.environ.get("ROUTER_ENDPOINT", "databricks-gpt-oss-20b")
 FEEDBACK_TABLE = os.environ.get("FEEDBACK_TABLE", "workspace.genai_course.dphone_chat_app_feedback")
+REQUESTS_TABLE = os.environ.get("REQUESTS_TABLE", "workspace.genai_course.dphone_chat_app_requests")
 WAREHOUSE_ID = os.environ.get("DATABRICKS_WAREHOUSE_ID", "09e1956a774371c6")
 
 st.set_page_config(page_title="dPhone Assistant", page_icon="📱", layout="wide")
@@ -184,7 +187,12 @@ def route_question(question: str) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def ask_rag(question: str) -> str:
+def ask_rag(question: str):
+    """Ask the RAG agent; return (answer, input_tokens, output_tokens).
+
+    Token counts come from the Responses API 'usage' block (None when absent)
+    and feed app-level request logging.
+    """
     # This agent endpoint speaks the Responses API: the required field is
     # 'input' (an array of messages), not the chat-completions 'messages'.
     payload = {"input": [{"role": "user", "content": question}]}
@@ -192,7 +200,8 @@ def ask_rag(question: str) -> str:
     # exceed 300s on the first request after an idle period.
     resp = rest("POST", f"/serving-endpoints/{RAG_ENDPOINT}/invocations",
                 payload, timeout=600)
-    return extract_text(resp)
+    usage = (resp or {}).get("usage") or {}
+    return extract_text(resp), usage.get("input_tokens"), usage.get("output_tokens")
 
 
 # --------------------------------------------------------------------------- #
@@ -344,6 +353,50 @@ def save_feedback(question, answer_source, rating, comment, answer_snippet) -> b
     return True
 
 
+def log_request(route, question, answer, token_count_input, token_count_output,
+                execution_duration_ms) -> bool:
+    """Append one request row to the app-level requests table.
+
+    Mirrors the engine-level inference logging so Genie/routed answers are
+    monitored like serving-endpoint answers: the 4.2a ETL adds toxicity and
+    the 4.2b monitor/alerts watch the processed table. Silent on failure —
+    telemetry must never break the chat. Values are passed as named statement
+    parameters (same rationale as save_feedback: quote-safe, injection-safe).
+    """
+    request_id = int(time.time() * 1000)
+    tok_in_sql = ":token_count_input" if token_count_input is not None else "NULL"
+    tok_out_sql = ":token_count_output" if token_count_output is not None else "NULL"
+    parameters = [
+        {"name": "request_id", "value": str(request_id), "type": "LONG"},
+        {"name": "route", "value": route, "type": "STRING"},
+        {"name": "input", "value": (question or "")[:2000], "type": "STRING"},
+        {"name": "output", "value": (answer or "")[:4000], "type": "STRING"},
+        {"name": "execution_duration_ms", "value": str(int(execution_duration_ms)), "type": "LONG"},
+    ]
+    if token_count_input is not None:
+        parameters.append({"name": "token_count_input",
+                           "value": str(int(token_count_input)), "type": "LONG"})
+    if token_count_output is not None:
+        parameters.append({"name": "token_count_output",
+                           "value": str(int(token_count_output)), "type": "LONG"})
+    try:
+        resp = rest("POST", "/api/2.0/sql/statements", {
+            "warehouse_id": WAREHOUSE_ID,
+            "statement": (
+                f"INSERT INTO {REQUESTS_TABLE} "
+                f"(request_id, request_time, route, input, output, "
+                f"token_count_input, token_count_output, execution_duration_ms) "
+                f"VALUES (:request_id, current_timestamp(), :route, :input, "
+                f":output, {tok_in_sql}, {tok_out_sql}, :execution_duration_ms)"
+            ),
+            "wait_timeout": "50s",
+            "parameters": parameters,
+        }, timeout=90)
+        return ((resp or {}).get("status") or {}).get("state") == "SUCCEEDED"
+    except Exception:  # noqa: BLE001
+        return False
+
+
 # --------------------------------------------------------------------------- #
 # Chart rendering
 # --------------------------------------------------------------------------- #
@@ -479,6 +532,7 @@ def answer_question(prompt: str):
     with st.chat_message("user"):
         st.markdown(prompt)
 
+    started = time.time()
     override = ROUTE_OPTIONS.get(st.session_state.get("route-override") or "Auto")
     if override:
         source = override
@@ -487,6 +541,7 @@ def answer_question(prompt: str):
             source = route_question(prompt)
     sections = []
     sql, tables, df, suggested = None, [], None, []
+    rag_tokens_in, rag_tokens_out = None, None
 
     if source in ("genie", "both"):
         try:
@@ -501,7 +556,7 @@ def answer_question(prompt: str):
     if source in ("rag", "both"):
         try:
             with st.status("📚 Searching product documents, wikis and PDFs…"):
-                rag_answer = ask_rag(prompt)
+                rag_answer, rag_tokens_in, rag_tokens_out = ask_rag(prompt)
                 sections.append("### 📚 Documentation (RAG agent)\n\n"
                                 + (rag_answer or "_No answer returned._"))
         except Exception as exc:  # noqa: BLE001
@@ -518,8 +573,12 @@ def answer_question(prompt: str):
         except Exception:  # noqa: BLE001
             df = None
 
+    answer = "\n\n".join(sections)
+    log_request(route=source, question=prompt, answer=answer,
+                token_count_input=rag_tokens_in, token_count_output=rag_tokens_out,
+                execution_duration_ms=int((time.time() - started) * 1000))
     st.session_state.messages.append(
-        {"role": "assistant", "content": "\n\n".join(sections), "id": str(uuid.uuid4()),
+        {"role": "assistant", "content": answer, "id": str(uuid.uuid4()),
          "source": source, "sql": sql, "tables": tables, "df": df,
          "suggested": suggested, "question": prompt, "feedback_saved": False})
     st.rerun()
