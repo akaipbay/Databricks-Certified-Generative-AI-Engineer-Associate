@@ -1,0 +1,2 @@
+# Databricks job export files are not supported in Git folders
+*.dbjob.json
