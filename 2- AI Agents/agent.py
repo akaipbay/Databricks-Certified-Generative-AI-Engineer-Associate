@@ -17,6 +17,7 @@ from mlflow.types.responses import (
     output_to_responses_items_stream,
     to_chat_completions_input,
 )
+from mlflow.types.responses_helpers import ResponseUsage
 from openai import OpenAI
 from pydantic import BaseModel
 from unitycatalog.ai.core.base import get_uc_function_client
@@ -116,7 +117,11 @@ class ToolCallingAgent(ResponsesAgent):
         """Executes the specified tool with the given arguments."""
         return self._tools_dict[tool_name].exec_fn(**args)
 
-    def call_llm(self, messages: list[dict[str, Any]]) -> Generator[dict[str, Any], None, None]:
+    def call_llm(
+        self,
+        messages: list[dict[str, Any]],
+        usage_sink: Optional[dict[str, int]] = None,
+    ) -> Generator[dict[str, Any], None, None]:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="PydanticSerializationUnexpectedValue")
             for chunk in self.model_serving_client.chat.completions.create(
@@ -124,8 +129,18 @@ class ToolCallingAgent(ResponsesAgent):
                 messages=to_chat_completions_input(messages),
                 tools=self.get_tool_specs(),
                 stream=True,
+                # The final SSE chunk carries this call's token usage (with an
+                # empty choices list); without this option it is never sent.
+                stream_options={"include_usage": True},
             ):
                 chunk_dict = chunk.to_dict()
+                if usage_sink is not None and chunk_dict.get("usage"):
+                    # chat-completions naming -> Responses naming; accumulated
+                    # across every LLM call in the request's tool loop.
+                    u = chunk_dict["usage"]
+                    usage_sink["input_tokens"] += u.get("prompt_tokens") or 0
+                    usage_sink["output_tokens"] += u.get("completion_tokens") or 0
+                    usage_sink["total_tokens"] += u.get("total_tokens") or 0
                 if len(chunk_dict.get("choices", [])) > 0:
                     yield chunk_dict
 
@@ -151,6 +166,7 @@ class ToolCallingAgent(ResponsesAgent):
         self,
         messages: list[dict[str, Any]],
         max_iter: int = 10,
+        usage_sink: Optional[dict[str, int]] = None,
     ) -> Generator[ResponsesAgentStreamEvent, None, None]:
         for _ in range(max_iter):
             last_msg = messages[-1]
@@ -160,7 +176,7 @@ class ToolCallingAgent(ResponsesAgent):
                 yield self.handle_tool_call(last_msg, messages)
             else:
                 yield from output_to_responses_items_stream(
-                    chunks=self.call_llm(messages), aggregator=messages
+                    chunks=self.call_llm(messages, usage_sink=usage_sink), aggregator=messages
                 )
 
         yield ResponsesAgentStreamEvent(
@@ -182,14 +198,30 @@ class ToolCallingAgent(ResponsesAgent):
                 }
             )
 
+        usage_sink = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         outputs = [
             event.item
-            for event in self.predict_stream(request)
+            for event in self.predict_stream(request, usage_sink=usage_sink)
             if event.type == "response.output_item.done"
         ]
-        return ResponsesAgentResponse(output=outputs, custom_outputs=request.custom_inputs)
+        usage = None
+        if usage_sink["total_tokens"]:
+            usage = ResponseUsage(
+                input_tokens=usage_sink["input_tokens"],
+                output_tokens=usage_sink["output_tokens"],
+                total_tokens=usage_sink["total_tokens"],
+                input_tokens_details={"cached_tokens": 0},
+                output_tokens_details={"reasoning_tokens": 0},
+            )
+        return ResponsesAgentResponse(
+            output=outputs, usage=usage, custom_outputs=request.custom_inputs
+        )
 
-    def predict_stream(self, request: ResponsesAgentRequest) -> Generator[ResponsesAgentStreamEvent, None, None]:
+    def predict_stream(
+        self,
+        request: ResponsesAgentRequest,
+        usage_sink: Optional[dict[str, int]] = None,
+    ) -> Generator[ResponsesAgentStreamEvent, None, None]:
         session_id = None
         if request.custom_inputs and "session_id" in request.custom_inputs:
             session_id = request.custom_inputs.get("session_id")
@@ -206,7 +238,7 @@ class ToolCallingAgent(ResponsesAgent):
         messages = to_chat_completions_input([i.model_dump() for i in request.input])
         if SYSTEM_PROMPT:
             messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
-        yield from self.call_and_run_tools(messages=messages)
+        yield from self.call_and_run_tools(messages=messages, usage_sink=usage_sink)
 
 
 # Log the model using MLflow
